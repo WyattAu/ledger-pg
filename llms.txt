@@ -1,10 +1,10 @@
 # ledger-pg
 
-> . Part of the WyattAu estate: https://wyattsnotes.wyattau.com
+> PostgreSQL persistence for double-entry ledgers — per-tenant isolation, optimistic concurrency via conditional update, period close, atomic reversal. Part of the WyattAu estate: https://wyattsnotes.wyattau.com
 
 ## Crates
 
-- [ledger-pg](https://docs.rs/ledger-pg): v?, 
+- [ledger-pg](https://docs.rs/ledger-pg): v0.2.2, PostgreSQL persistence for double-entry ledgers — per-tenant isolation, optimistic concurrency via conditional update, period close, atomic reversal
 
 ## Docs
 

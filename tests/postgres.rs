@@ -258,3 +258,130 @@ async fn reversal_is_atomic_and_doubly_refused() {
         .expect("posts after the refusal");
     assert_eq!(next, 3, "JE-1, JE-1R, then this: the refusal consumed none");
 }
+
+// --- product dimension (0.2.3, double-entry 0.1.2's `Line.product`) ---
+
+fn tagged_sale(id: &str, product: Option<&str>) -> JournalEntry {
+    let mut debit = Line::debit("1000", double_entry::Amount::minor(12_000, currencies::GBP));
+    let mut credit = Line::credit("4000", double_entry::Amount::minor(12_000, currencies::GBP));
+    if let Some(slug) = product {
+        let tag = double_entry::ProductTag::new(slug).expect("valid slug in fixtures");
+        debit = debit.with_product(tag.clone());
+        credit = credit.with_product(tag);
+    }
+    JournalEntry::draft(id, "2026-07-02", "2026-07", vec![debit, credit])
+}
+
+#[tokio::test]
+async fn the_product_dimension_round_trips_through_the_database() {
+    let Some((_pg, ledger)) = ledger_for("product").await else {
+        return;
+    };
+    ledger
+        .post(&tagged_sale("JE-TAG", Some("x402.digest.weekly")))
+        .await
+        .expect("tagged entry posts");
+    ledger
+        .post(&sale_entry("JE-PLAIN"))
+        .await
+        .expect("plain posts");
+
+    let entries = ledger.posted_entries().await.expect("reads");
+    assert_eq!(entries.len(), 2);
+    let tagged = entries
+        .iter()
+        .find(|e| e.id == "JE-TAG")
+        .expect("tagged read back");
+    let debit = tagged.lines.first().expect("two lines");
+    assert_eq!(
+        debit.product.as_ref().map(double_entry::ProductTag::as_str),
+        Some("x402.digest.weekly"),
+        "the slug survives storage"
+    );
+    let plain = entries
+        .iter()
+        .find(|e| e.id == "JE-PLAIN")
+        .expect("plain read back");
+    assert!(
+        plain.lines.iter().all(|l| l.product.is_none()),
+        "untagged lines read back as None, not empty strings"
+    );
+
+    // Single-entry lookup agrees.
+    let one = ledger
+        .posted_entry("JE-TAG")
+        .await
+        .expect("lookup")
+        .expect("exists");
+    assert_eq!(
+        one.lines.first().expect("line").product,
+        tagged.lines.first().expect("line").product
+    );
+
+    // The hash chain covers amounts, not product (chain v1 frozen): a
+    // product-tagged ledger still verifies end to end.
+    let verification = ledger_pg::verify_chain(&ledger).await.expect("verify");
+    assert_eq!(verification.broken_at, None, "chain v1 is untouched");
+}
+
+#[tokio::test]
+async fn a_reversal_carries_the_product_dimension_onto_its_counter_legs() {
+    let Some((_pg, ledger)) = ledger_for("product-reversal").await else {
+        return;
+    };
+    ledger
+        .post(&tagged_sale("JE-TAG", Some("crawlkit.audit")))
+        .await
+        .expect("posts");
+    ledger
+        .reverse("JE-TAG", "JE-TAG-R")
+        .await
+        .expect("reverses");
+
+    let counter = ledger
+        .posted_entry("JE-TAG-R")
+        .await
+        .expect("lookup")
+        .expect("counter exists");
+    assert_eq!(
+        counter.lines.iter().filter(|l| l.product.is_some()).count(),
+        counter.lines.len(),
+        "every counter leg inherits the product, like the memo does"
+    );
+    assert_eq!(
+        counter.reverses.as_deref(),
+        Some("JE-TAG"),
+        "lineage populated on read"
+    );
+}
+
+#[tokio::test]
+async fn the_window_query_bounds_are_inclusive_on_both_edges() {
+    let Some((_pg, ledger)) = ledger_for("window").await else {
+        return;
+    };
+    for (id, date) in [
+        ("JE-BEFORE", "2026-07-01"),
+        ("JE-FIRST", "2026-07-02"),
+        ("JE-LAST", "2026-07-08"),
+        ("JE-AFTER", "2026-07-09"),
+    ] {
+        let mut debit = Line::debit("1000", double_entry::Amount::minor(100, currencies::GBP));
+        let credit = Line::credit("4000", double_entry::Amount::minor(100, currencies::GBP));
+        if id == "JE-BEFORE" {
+            debit = debit.with_memo("out of window");
+        }
+        let entry = JournalEntry::draft(id, date, "2026-07", vec![debit, credit]);
+        ledger.post(&entry).await.expect("posts");
+    }
+    let windowed = ledger
+        .posted_entries_between(Some("2026-07-02"), Some("2026-07-08"))
+        .await
+        .expect("window query");
+    let ids: Vec<&str> = windowed.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["JE-FIRST", "JE-LAST"],
+        "edges inclusive, neighbours excluded"
+    );
+}

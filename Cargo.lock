@@ -151,9 +151,9 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "double-entry"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56a8b69418f349404539d7ad2c577912a9d3ef713a5cf834e26fecfdfbcc9732"
+checksum = "65b571450c1cb5776daa3409ba3fa19fffaff11134da3c6116b637e0784d3573"
 
 [[package]]
 name = "either"
@@ -478,7 +478,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "ledger-pg"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "double-entry",
  "hex",

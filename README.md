@@ -38,6 +38,20 @@ lineage in `ledger_reversals`, all in one transaction. This mirrors
 counter cancels it, and a second reversal of the same entry is refused by the
 lineage table under the same row lock.
 
+## The product dimension
+
+Lines can carry a product tag (`double-entry` 0.1.2's `Line.product`, e.g.
+`x402.digest.weekly`). The `ledger_lines` table persists it as a nullable
+`product` column, added idempotently by `ensure_schema` (`ADD COLUMN IF NOT
+EXISTS`, the same expand-only migration the chain columns use): no backfill,
+old writers keep working, untagged lines read back as `None`. Reversal
+counter-entries inherit the tag like the memo, so a reversed settlement nets
+out per product in revenue reports (`pay-kit`'s `what-paid` reads through
+`posted_entries_between` and `posted_entry`). The tag is deliberately outside
+hash-chain v1: folding it into the canonical form mid-flight would strand
+pre-bump chains while 0.2.2 writers still run, and the chain-version bump
+that covers it lands when writers are homogeneous.
+
 ## Tests
 
 `TEST_DATABASE_URL` is used if set; otherwise the harness starts a throwaway

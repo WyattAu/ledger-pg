@@ -5,6 +5,30 @@ Changelog](https://keepachangelog.com/); versions follow [semver](https://semver
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-24
+
+### Added
+
+- **The product dimension** (`double-entry` 0.1.2's `Line.product`):
+  `ledger_lines` gains a nullable `product` column via idempotent
+  `ADD COLUMN IF NOT EXISTS` (expand-only, no backfill, 0.2.2 writers keep
+  working), persisted on post, inherited by reversal counter-entries, and
+  round-tripped through every read path. Invalid stored slugs fail loudly
+  (`InvalidProduct`).
+- `posted_entries_between(since, until)`: the inclusive window query
+  `pay-kit`'s `what-paid` reporter reads weeks through.
+- `posted_entry(id)`: single-entry lookup, how a reporter resolves a reversal
+  back to the entry it undoes.
+- `posted_entries` now populates `JournalEntry::reverses` (the column existed;
+  the read path never carried it).
+
+### Not changed
+
+- Hash-chain v1 is untouched: the canonical form still covers six line fields
+  and product is not one of them, so pre-0.2.3 rows verify unchanged. A
+  product-aware chain format is a deliberate future version bump, taken when
+  writers are homogeneous (see `HASH_VERSION`).
+
 ## [0.2.1] - 2026-10-26
 
 ### Fixed

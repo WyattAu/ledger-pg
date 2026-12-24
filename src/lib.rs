@@ -45,7 +45,7 @@
 //! neither does, because a reversed flag without its counter-entry (or the
 //! inverse) is a ledger that lies about its own history.
 
-use double_entry::{JournalEntry, Ledger, Line, Side};
+use double_entry::{JournalEntry, Ledger, Line, ProductTag, Side};
 use sqlx::postgres::PgPool;
 
 /// Why a persistence operation failed.
@@ -97,6 +97,15 @@ pub enum PgLedgerError {
     /// A stored currency is not in `double_entry`'s table.
     #[error("unknown currency {0}")]
     UnknownCurrency(String),
+    /// A stored product slug is not a valid `double_entry::ProductTag` — the
+    /// row was written by something other than this crate.
+    #[error("stored product {tag:?} on entry {entry} is not a valid product slug")]
+    InvalidProduct {
+        /// The entry carrying the bad tag.
+        entry: String,
+        /// The rejected slug.
+        tag: String,
+    },
     /// The database rejected something.
     #[error(transparent)]
     Database(#[from] sqlx::Error),
@@ -180,6 +189,16 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<(), PgLedgerError> {
     )
     .execute(&mut *tx)
     .await?;
+    // The product dimension (`double-entry` 0.1.2's `Line.product`), additive
+    // over 0.2.x installs exactly like the chain columns above: nullable, no
+    // backfill — pre-existing lines read back as `None`, and 0.2.2 writers
+    // keep working untouched. Deliberately outside hash-chain v1 (see
+    // `RawLine`): folding product into the canonical form mid-flight would
+    // strand pre-bump chains while 0.2.2 writers still run; the v2 bump that
+    // covers product lands when writers are homogeneous.
+    sqlx::query("ALTER TABLE ledger_lines ADD COLUMN IF NOT EXISTS product TEXT")
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -314,8 +333,8 @@ impl PgLedger {
         for (idx, line) in entry.lines.iter().enumerate() {
             sqlx::query(
                 "INSERT INTO ledger_lines (tenant_id, entry_id, idx, account, side,
-                     amount_units, amount_scale, amount_currency, line_memo)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                     amount_units, amount_scale, amount_currency, line_memo, product)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             )
             .bind(&self.tenant)
             .bind(&entry.id)
@@ -329,6 +348,7 @@ impl PgLedger {
             .bind(line.amount.scale as i32)
             .bind(line.amount.currency.alpha)
             .bind(&line.memo)
+            .bind(line.product.as_ref().map(ProductTag::as_str))
             .execute(&mut *tx)
             .await?;
         }
@@ -430,9 +450,11 @@ impl PgLedger {
         // The counter-entry mirrors every line's side with its amount
         // unchanged — negating the amount too would be a double negation that
         // reverses nothing at all. It joins the hash chain: the reversal is
-        // as much a posting as the entry it corrects.
-        let lines: Vec<(String, String, i64, i32, String, Option<String>)> = sqlx::query_as(
-            "SELECT account, side, amount_units, amount_scale, amount_currency, line_memo
+        // as much a posting as the entry it corrects. The product dimension
+        // is carried onto the counter's legs like the memo is, so a reversed
+        // settlement nets out per product in revenue reports.
+        let lines: Vec<StoredLine> = sqlx::query_as(
+            "SELECT account, side, amount_units, amount_scale, amount_currency, line_memo, product
              FROM ledger_lines WHERE tenant_id = $1 AND entry_id = $2 ORDER BY idx",
         )
         .bind(&self.tenant)
@@ -457,7 +479,7 @@ impl PgLedger {
         // before any customer ledger did.
         let flipped: Vec<RawLine> = lines
             .iter()
-            .map(|(account, side, units, scale, currency, memo)| {
+            .map(|(account, side, units, scale, currency, memo, _product)| {
                 (
                     account.clone(),
                     if side == "debit" {
@@ -472,6 +494,11 @@ impl PgLedger {
                 )
             })
             .collect();
+        // The counter's stored product per line, index-aligned with `flipped`
+        // for the insert; the hash inputs above stay chain-format v1 (six
+        // fields — product is not hashed yet, see `RawLine`).
+        let flipped_products: Vec<Option<String>> =
+            lines.iter().map(|(.., product)| product.clone()).collect();
         // One clock read, shared by the stored row and its hash: calling the
         // clock twice could straddle midnight and make the hash wrong.
         let reversal_date = chrono_date_today();
@@ -504,11 +531,13 @@ impl PgLedger {
         .bind(&reversal_hash)
         .execute(&mut *tx)
         .await?;
-        for (idx, (account, side, units, scale, currency, memo)) in flipped.iter().enumerate() {
+        for (idx, ((account, side, units, scale, currency, memo), product)) in
+            flipped.iter().zip(flipped_products.iter()).enumerate()
+        {
             sqlx::query(
                 "INSERT INTO ledger_lines (tenant_id, entry_id, idx, account, side,
-                     amount_units, amount_scale, amount_currency, line_memo)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                     amount_units, amount_scale, amount_currency, line_memo, product)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             )
             .bind(&self.tenant)
             .bind(reversal_id)
@@ -523,6 +552,7 @@ impl PgLedger {
             .bind(scale)
             .bind(currency)
             .bind(memo)
+            .bind(product)
             .execute(&mut *tx)
             .await?;
         }
@@ -549,46 +579,108 @@ impl PgLedger {
     /// Every posted entry, oldest first — the input `report-kit`'s trial
     /// balance aggregates.
     pub async fn posted_entries(&self) -> Result<Vec<JournalEntry>, PgLedgerError> {
-        let headers: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
-            "SELECT id, date, period, memo FROM ledger_entries
-             WHERE tenant_id = $1 AND state = 'posted' ORDER BY date, id",
+        self.posted_entries_between(None, None).await
+    }
+
+    /// Every posted entry whose `date` falls in the inclusive window
+    /// `since..=until`, oldest first; `None` bounds are open. Dates are
+    /// `YYYY-MM-DD` strings by ledger design, so lexicographic comparison is
+    /// chronological — the window is a plain SQL range. This is the query
+    /// `pay-kit`'s what-paid reporter windows its weeks with.
+    pub async fn posted_entries_between(
+        &self,
+        since: Option<&str>,
+        until: Option<&str>,
+    ) -> Result<Vec<JournalEntry>, PgLedgerError> {
+        let headers: Vec<StoredHeader> = sqlx::query_as(
+            "SELECT id, date, period, memo, reverses FROM ledger_entries
+             WHERE tenant_id = $1 AND state = 'posted'
+               AND ($2 IS NULL OR date >= $2)
+               AND ($3 IS NULL OR date <= $3)
+             ORDER BY date, id",
         )
         .bind(&self.tenant)
+        .bind(since)
+        .bind(until)
         .fetch_all(&self.pool)
         .await?;
         let mut entries = Vec::new();
-        for (id, date, period, memo) in headers {
-            let lines: Vec<(String, String, i64, i32, String, Option<String>)> = sqlx::query_as(
-                "SELECT account, side, amount_units, amount_scale, amount_currency, line_memo
-                 FROM ledger_lines WHERE tenant_id = $1 AND entry_id = $2 ORDER BY idx",
-            )
-            .bind(&self.tenant)
-            .bind(&id)
-            .fetch_all(&self.pool)
-            .await?;
-            let mut built = Vec::new();
-            for (account, side, units, _scale, currency, line_memo) in lines {
-                // The currency comes back from the row; lookup is by alpha
-                // code, so an unknown code fails loudly.
-                let ccy = double_entry::money::currencies::ALL
-                    .iter()
-                    .copied()
-                    .find(|c| c.alpha == currency)
-                    .ok_or_else(|| PgLedgerError::UnknownCurrency(currency.clone()))?;
-                let mut line = match side.as_str() {
-                    "debit" => Line::debit(account, double_entry::Amount::minor(units, ccy)),
-                    _ => Line::credit(account, double_entry::Amount::minor(units, ccy)),
-                };
-                if let Some(m) = line_memo {
-                    line = line.with_memo(m);
-                }
-                built.push(line);
-            }
-            let mut entry = JournalEntry::draft(id, date, period, built);
-            entry.memo = memo;
+        for (id, date, period, memo, reverses) in headers {
+            let mut entry = self.load_entry(&id, &date, &period, memo).await?;
+            entry.reverses = reverses;
             entries.push(entry);
         }
         Ok(entries)
+    }
+
+    /// One posted entry by id, with lines, memo, and `reverses` — how a
+    /// reporter resolves a reversal counter-entry back to the entry it
+    /// undoes. `None` when no such posted entry exists.
+    pub async fn posted_entry(&self, id: &str) -> Result<Option<JournalEntry>, PgLedgerError> {
+        let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT date, period, memo, reverses FROM ledger_entries
+             WHERE tenant_id = $1 AND id = $2 AND state = 'posted'",
+        )
+        .bind(&self.tenant)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            None => Ok(None),
+            Some((date, period, memo, reverses)) => {
+                let mut entry = self.load_entry(id, &date, &period, memo).await?;
+                entry.reverses = reverses;
+                Ok(Some(entry))
+            }
+        }
+    }
+
+    /// The lines of one entry, rebuilt as `double-entry` lines (memo and
+    /// product round-tripped). Shared by every read path.
+    async fn load_entry(
+        &self,
+        id: &str,
+        date: &str,
+        period: &str,
+        memo: Option<String>,
+    ) -> Result<JournalEntry, PgLedgerError> {
+        let lines: Vec<StoredLine> = sqlx::query_as(
+            "SELECT account, side, amount_units, amount_scale, amount_currency, line_memo, product
+             FROM ledger_lines WHERE tenant_id = $1 AND entry_id = $2 ORDER BY idx",
+        )
+        .bind(&self.tenant)
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut built = Vec::new();
+        for (account, side, units, _scale, currency, line_memo, product) in lines {
+            // The currency comes back from the row; lookup is by alpha
+            // code, so an unknown code fails loudly.
+            let ccy = double_entry::money::currencies::ALL
+                .iter()
+                .copied()
+                .find(|c| c.alpha == currency)
+                .ok_or_else(|| PgLedgerError::UnknownCurrency(currency.clone()))?;
+            let mut line = match side.as_str() {
+                "debit" => Line::debit(account, double_entry::Amount::minor(units, ccy)),
+                _ => Line::credit(account, double_entry::Amount::minor(units, ccy)),
+            };
+            if let Some(m) = line_memo {
+                line = line.with_memo(m);
+            }
+            if let Some(p) = product {
+                let tag =
+                    ProductTag::new(p.clone()).map_err(|_| PgLedgerError::InvalidProduct {
+                        entry: id.to_string(),
+                        tag: p,
+                    })?;
+                line = line.with_product(tag);
+            }
+            built.push(line);
+        }
+        let mut entry = JournalEntry::draft(id, date, period, built);
+        entry.memo = memo;
+        Ok(entry)
     }
 }
 
@@ -596,6 +688,22 @@ impl PgLedger {
 /// hashes these raw fields — the stored scale is what was hashed, so no
 /// reconstruction through the currency table can perturb the canonical form.
 pub type RawLine = (String, String, i64, i32, String, Option<String>);
+
+/// A line as read back, `RawLine` plus the product dimension. Not a hash
+/// input (chain v1 frozen); the reporter's grouping key.
+type StoredLine = (
+    String,
+    String,
+    i64,
+    i32,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
+/// An entry header as read back: id, date, period, memo, and the id it
+/// reverses.
+type StoredHeader = (String, String, String, Option<String>, Option<String>);
 
 /// Hash-chain format version. Bump when the canonical serialization changes;
 /// stored hashes carry no version marker in v1, so a bump means "verify
